@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hava Telleri</title>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@1,500&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;height:100%;background:#17141a;color:#f3eefa;font:italic 20px "Cormorant Garamond",serif}
+canvas{width:100%;height:100%;object-fit:contain}
+#p{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center}
+button{font:inherit;color:inherit;background:none;border:1px solid #c9a6ff;border-radius:40px;padding:8px 24px;cursor:pointer}
+#c2{position:fixed;right:12px;bottom:12px}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="p">
+<h1>Hava Telleri</h1>
+<div>İki elinle baş ve işaret parmağını birleştir, ayır ve bırak: tel gerilir.<br>Kısa tel ince, uzun tel kalın ses verir.<br>Parmak ucunla tele vur. Yumruğunla tele dokunursan silinir.</div>
+<button id="go">Kamerayı aç</button><div id="msg"></div>
+</div>
+<button id="c2">Telleri temizle</button>
+<script type="module">
+const $=id=>document.getElementById(id), cv=$('c'), g=cv.getContext('2d'), video=document.createElement('video');
+video.playsInline=true; video.muted=true;
+const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const NAMES=['C','C♯','D','D♯','E','F','F♯','G','G♯','A','A♯','B'];
+// Mi majör, kalından inceye
+const SCALE=[]; for(let m=52;m<=88;m++) if([4,6,8,9,11,1,3].includes(m%12)) SCALE.push(m);
+const name=m=>NAMES[m%12]+(Math.floor(m/12)-1);
+let ac, det, strings=[], draft=null, hands={}, note='', last=-1;
+const cache={};
+function play(m){
+  if(!cache[m]){ // Karplus-Strong tel sentezi
+    const sr=ac.sampleRate, n=Math.round(sr/(440*2**((m-69)/12))), b=ac.createBuffer(1,sr*2,sr), d=b.getChannelData(0);
+    for(let i=0;i<d.length;i++) d[i]=i<n?Math.random()*2-1:(d[i-n]+d[i-n+1])*.498;
+    cache[m]=b;
+  }
+  const s=ac.createBufferSource(), v=ac.createGain(); s.buffer=cache[m]; v.gain.value=.35;
+  s.connect(v).connect(ac.destination); s.start();
+}
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const side=(a,b,c)=>(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+const crosses=(p,q,a,b)=>side(a,b,p)*side(a,b,q)<0&&side(p,q,a)*side(p,q,b)<0;
+function near(p,a,b){
+  const dx=b.x-a.x,dy=b.y-a.y,t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy)));
+  return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
+}
+function noteFor(len){
+  const t=Math.max(0,Math.min(1,(len/cv.width-.08)/.62));
+  return SCALE[Math.round((1-t)*(SCALE.length-1))];
+}
+function update(res,now){
+  const seen=new Set();
+  res.landmarks.forEach((lm,i)=>{
+    let k=res.handedness[i][0].categoryName; if(seen.has(k)) k+='2'; seen.add(k);
+    const pts=lm.map(p=>({x:(1-p.x)*cv.width,y:p.y*cv.height}));
+    const h=hands[k]||(hands[k]={}), size=dist(pts[0],pts[9]), r=dist(pts[4],pts[8])/size;
+    h.prev=h.pts; h.pts=pts; h.lost=0;
+    h.pinch=h.pinch?r<.55:r<.3;
+    h.at={x:(pts[4].x+pts[8].x)/2,y:(pts[4].y+pts[8].y)/2};
+    const fist=!h.pinch&&[8,12,16,20].every(j=>dist(pts[j],pts[0])<size*1.15);
+    if(fist) strings=strings.filter(s=>{const hit=near(pts[9],s.a,s.b)<size*.5; if(hit) note=name(s.m)+' teli silindi'; return !hit});
+    else if(!h.pinch&&h.prev) for(const s of strings)
+      if(now-s.hit>180&&[4,8,12,16,20].some(j=>crosses(h.prev[j],pts[j],s.a,s.b))){s.hit=now;play(s.m);note=name(s.m)+' teli'}
+  });
+  for(const k in hands) if(!seen.has(k)&&++hands[k].lost>6) delete hands[k];
+  const p=Object.values(hands).filter(h=>h.pinch);
+  if(p.length==2){
+    const [a,b]=[p[0].at,p[1].at].sort((u,v)=>u.x-v.x);
+    draft={a,b,m:noteFor(dist(a,b))};
+  } else if(draft){
+    if(dist(draft.a,draft.b)>cv.width*.08){strings.push({...draft,hit:now+350});play(draft.m);note=name(draft.m)+' teli'}
+    draft=null;
+  }
+}
+function line(s,now,big){
+  const {a,b}=s, age=now-s.hit, col=(a.x+b.x)/2<cv.width/2?'#aeeaff':'#d6a8ff';
+  const w=age>=0&&age<600?Math.sin(age/12)*14*(1-age/600):0;
+  g.strokeStyle=g.fillStyle=g.shadowColor=col; g.shadowBlur=18; g.lineWidth=3;
+  g.beginPath(); g.moveTo(a.x,a.y); g.quadraticCurveTo((a.x+b.x)/2,(a.y+b.y)/2+w,b.x,b.y); g.stroke();
+  for(const p of [a,b]){g.beginPath();g.arc(p.x,p.y,big?11:6,0,7);g.fill()}
+  g.font=`italic ${big?44:22}px "Cormorant Garamond",serif`; g.fillStyle='#fff';
+  g.fillText(name(s.m),big?(a.x+b.x)/2:a.x,(big?(a.y+b.y)/2:a.y)-14);
+}
+function frame(now){
+  requestAnimationFrame(frame);
+  if(video.currentTime!==last){last=video.currentTime;update(det.detectForVideo(video,now),now)}
+  g.shadowBlur=0; g.save(); g.translate(cv.width,0); g.scale(-1,1); g.drawImage(video,0,0); g.restore();
+  g.fillStyle='rgba(23,20,26,.4)'; g.fillRect(0,0,cv.width,cv.height);
+  strings.forEach(s=>line(s,now)); if(draft) line({...draft,hit:-1e9},now,true);
+  g.fillStyle='#fff';
+  for(const h of Object.values(hands)) if(!h.lost) for(const j of [4,8,12,16,20]){g.beginPath();g.arc(h.pts[j].x,h.pts[j].y,5,0,7);g.fill()}
+  g.font='italic 30px "Cormorant Garamond",serif'; g.fillText(note,20,40);
+}
+$('c2').onclick=()=>{strings=[];note=''};
+$('go').onclick=async()=>{
+  $('go').disabled=true; ac=ac||new AudioContext(); ac.resume();
+  try{
+    $('msg').textContent='Kamera açılıyor…';
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720,facingMode:'user'}});
+    await video.play(); cv.width=video.videoWidth; cv.height=video.videoHeight;
+    $('msg').textContent='El takibi yükleniyor…';
+    const {FilesetResolver,HandLandmarker}=await import(V+'/vision_bundle.mjs');
+    det=await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(V+'/wasm'),{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+      runningMode:'VIDEO',numHands:2});
+    $('p').hidden=true; $('p').style.display='none'; requestAnimationFrame(frame);
+  }catch(e){
+    $('go').disabled=false;
+    $('msg').textContent='Açılamadı. Kamera iznini ve internet bağlantını kontrol edip tekrar dene. ('+e.message+')';
+  }
+};
+</script></body></html>
